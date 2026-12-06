@@ -53,7 +53,7 @@ ARQUIVO_BRUTO = os.path.join(PASTA_DADOS, "ian_findes_bruto.json")
 ARQUIVO_TABULAR_JSON = os.path.join(PASTA_DADOS, "ian_findes_tabular.json")
 ARQUIVO_TABULAR_CSV = os.path.join(PASTA_DADOS, "ian_findes_tabular.csv")
 
-# Visões derivadas prontas para análise
+# Visoes derivadas prontas para analise
 ARQUIVO_MUNICIPIOS_JSON = os.path.join(PASTA_DADOS, "ian_findes_municipios_clusters.json")
 ARQUIVO_MUNICIPIOS_CSV = os.path.join(PASTA_DADOS, "ian_findes_municipios_clusters.csv")
 ARQUIVO_METODOLOGIA_JSON = os.path.join(PASTA_DADOS, "ian_findes_clusters_metodologia.json")
@@ -176,30 +176,48 @@ def salvar_csv(caminho, registros, colunas_preferenciais=None):
             writer.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in colunas})
 
 
+def descobrir_links_pagina_ian():
+    """Consulta a pagina institucional do IAN-Findes para encontrar eventuais links atualizados."""
+    achados = {"xlsx": [], "pdf": []}
+    try:
+        resp = requests.get(URL_PAGINA_IAN, headers=HEADERS_HTTP, timeout=30)
+        if resp.status_code != 200:
+            return achados
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for a in soup.find_all("a", href=True):
+            full_url = urljoin(URL_PAGINA_IAN, a["href"].strip())
+            low = normalizar_chave(f"{a.get_text(' ', strip=True)} {full_url}")
+            if (".xlsx" in full_url.lower() or ":x:" in full_url.lower() or "base" in low or "planilha" in low) and full_url not in achados["xlsx"]:
+                if any(k in full_url.lower() for k in ("sharepoint", ".xlsx", ".xls")):
+                    achados["xlsx"].append(full_url)
+            if (".pdf" in full_url.lower() or "referencial" in low or "metodologia" in low) and full_url not in achados["pdf"]:
+                if any(k in full_url.lower() for k in ("sharepoint", ".pdf")):
+                    achados["pdf"].append(full_url)
+    except Exception as e:
+        print(f"   [AVISO] Consulta auxiliar em {URL_PAGINA_IAN} falhou: {e}")
+    return achados
+
+
 def gerar_urls_download_sharepoint(url):
-    """Gera variações de URL de download direto para links públicos do SharePoint / OneDrive for Business."""
+    """Gera variacoes de URL de download direto para links publicos do SharePoint / OneDrive."""
     urls_tentativa = []
     parsed = urlparse(url)
     qs = parse_qs(parsed.query)
 
-    # Caso 1: URL do tipo onedrive.aspx?id=/personal/.../arquivo.pdf
     if "id" in qs and qs["id"]:
         doc_path = unquote(qs["id"][0])
         base_host = f"{parsed.scheme}://{parsed.netloc}"
-        # Endpoint download.aspx do SharePoint
         personal_match = re.match(r"^(/personal/[^/]+)", doc_path)
         if personal_match:
             site_prefix = personal_match.group(1)
             urls_tentativa.append(f"{base_host}{site_prefix}/_layouts/15/download.aspx?SourceUrl={doc_path}")
         urls_tentativa.append(f"{base_host}{doc_path}")
 
-    # Caso 2: Link de compartilhamento curto (/:x:/g/personal/...)
     if "download=1" not in url:
         sep = "&" if "?" in url else "?"
         urls_tentativa.append(f"{url}{sep}download=1")
     urls_tentativa.append(url)
 
-    # Remove duplicadas preservando ordem
     unicas = []
     for u in urls_tentativa:
         if u not in unicas:
@@ -218,7 +236,7 @@ def validar_bytes_arquivo(conteudo, tipo_esperado):
 
 
 async def baixar_sharepoint_com_fallback(url, tipo_esperado):
-    """Tenta baixar o arquivo do SharePoint via requests (com sessão/cookies) e faz fallback via Playwright."""
+    """Tenta baixar o arquivo do SharePoint via requests e faz fallback via Playwright."""
     sess = requests.Session()
     sess.headers.update(HEADERS_HTTP)
 
@@ -251,7 +269,6 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
         url_final = url
 
         try:
-            # Tenta interceptar o download disparado automaticamente ou por botão "Baixar"
             for candidato in gerar_urls_download_sharepoint(url):
                 try:
                     async with page.expect_download(timeout=15000) as dl_info:
@@ -271,7 +288,6 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
             if conteudo_capturado is None:
                 await page.goto(url, wait_until="domcontentloaded", timeout=60000)
                 await asyncio.sleep(5.0)
-                # Procura botão Baixar / Download na barra do SharePoint/OneDrive
                 seletores_btn = [
                     'button[name="Baixar"]',
                     'button[name="Download"]',
@@ -296,7 +312,102 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
                                     url_final = download.url or url
                                     break
                         except Exception:
-        # Mapeia colunas-chave se a guia tiver estrutura relacional (município, cluster, microrregião, ano, eixo, categoria, indicador, nota/valor e rankings)
+                            pass
+        finally:
+            await browser.close()
+
+    if conteudo_capturado:
+        print(f"   [OK PLAYWRIGHT] Arquivo capturado ({len(conteudo_capturado)} bytes).")
+    return conteudo_capturado, url_final
+
+
+def ler_todas_as_guias_xlsx(conteudo_bytes):
+    wb = openpyxl.load_workbook(BytesIO(conteudo_bytes), data_only=True, read_only=True)
+    guias = {}
+    for nome_guia in wb.sheetnames:
+        nome_limpo = limpar_texto(nome_guia)
+        ws = wb[nome_guia]
+        linhas = []
+        for row in ws.iter_rows(values_only=True):
+            valores = [
+                v.strftime("%Y-%m-%d") if isinstance(v, datetime) else v
+                for v in row
+            ]
+            if any(v is not None and limpar_texto(v) != "" for v in valores):
+                linhas.append(valores)
+        if nome_limpo and linhas:
+            guias[nome_limpo] = linhas
+    wb.close()
+    return guias
+
+
+def extrair_texto_pdf(conteudo_bytes):
+    paginas = []
+    if TEM_PDFPLUMBER:
+        with pdfplumber.open(BytesIO(conteudo_bytes)) as pdf:
+            for idx, page in enumerate(pdf.pages, start=1):
+                txt = page.extract_text() or ""
+                if txt.strip():
+                    paginas.append({"pagina": idx, "texto": txt})
+    elif TEM_PYPDF:
+        reader = PdfReader(BytesIO(conteudo_bytes))
+        for idx, page in enumerate(reader.pages, start=1):
+            txt = page.extract_text() or ""
+            if txt.strip():
+                paginas.append({"pagina": idx, "texto": txt})
+    return paginas
+
+
+def identificar_municipio_es(valor):
+    s = limpar_texto(valor)
+    if not s:
+        return None, ""
+    if s in MAPA_COD_IBGE:
+        return s, MAPA_COD_IBGE[s]
+    chave = re.sub(r"\s*[\-/]\s*es$", "", normalizar_chave(s)).strip()
+    if chave in MAPA_MUN_IBGE:
+        return MAPA_MUN_IBGE[chave]
+    return None, ""
+
+
+def identificar_eixo_ian(texto):
+    low = normalizar_chave(texto)
+    if "infraestrutura" in low:
+        return "Infraestrutura"
+    if "potencial" in low and "mercado" in low:
+        return "Potencial de Mercado"
+    if "capital humano" in low:
+        return "Capital Humano"
+    if "gestao publica" in low or "gestao fiscal" in low:
+        return "Gestão Pública"
+    if "ian" in low or "geral" in low or "indice" in low:
+        return "IAN Geral"
+    return ""
+
+
+def tabularizar_base_ian(guias, url_origem, data_coleta):
+    registros_completos = []
+    mapa_municipios = {}
+
+    for idx_guia, (nome_guia_raw, linhas) in enumerate(guias.items(), start=1):
+        nome_guia = limpar_texto(nome_guia_raw)
+        if not nome_guia or normalizar_chave(nome_guia) in GUIAS_IGNORADAS or len(linhas) < 2:
+            continue
+
+        # Detecta a linha de cabecalho (procura termos como municipio, cluster, eixo, indicador, ano, 2024, etc.)
+        idx_cab = 0
+        for i, r in enumerate(linhas[:8]):
+            txts = [normalizar_chave(c) for c in r if limpar_texto(c)]
+            if any(
+                any(k in t for k in ("municipio", "cidade", "cluster", "eixo", "indicador", "cod_ibge", "ibge", "2020", "2021", "2022", "2023", "2024", "2025", "2026"))
+                for t in txts
+            ):
+                idx_cab = i
+                break
+
+        cabecalho = [limpar_texto(c) or f"Coluna_{j + 1}" for j, c in enumerate(linhas[idx_cab])]
+        cab_norm = [normalizar_chave(c) for c in cabecalho]
+
         col_mun = next((j for j, c in enumerate(cab_norm) if any(k in c for k in ("municipio", "cidade", "nome_mun"))), None)
         col_cod = next((j for j, c in enumerate(cab_norm) if any(k in c for k in ("cod_ibge", "codigo_ibge", "ibge", "cod_mun"))), None)
         col_cluster = next((j for j, c in enumerate(cab_norm) if "cluster" in c or "agrupamento" in c), None)
@@ -307,7 +418,6 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
         col_ind = next((j for j, c in enumerate(cab_norm) if "indicador" in c or "variavel" in c), None)
         col_nota = next((j for j, c in enumerate(cab_norm) if c in ("nota", "valor", "indice", "ian", "score", "pontuacao", "resultado")), None)
 
-        # Colunas específicas de posição/ranking (estado, cluster, regional/microrregional e genérica)
         col_rank_est = next((j for j, c in enumerate(cab_norm) if ("rank" in c or "posic" in c or "classif" in c) and any(k in c for k in ("estad", "geral", "es", "total"))), None)
         col_rank_cl = next((j for j, c in enumerate(cab_norm) if ("rank" in c or "posic" in c or "classif" in c) and ("cluster" in c or "grupo" in c)), None)
         col_rank_reg = next((j for j, c in enumerate(cab_norm) if ("rank" in c or "posic" in c or "classif" in c) and ("regi" in c or "micro" in c)), None)
@@ -318,7 +428,6 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
             if not any(limpar_texto(c) for c in row):
                 continue
 
-            # Identifica município na linha
             cod_ibge, nome_mun = None, ""
             if col_cod is not None and col_cod < len(row):
                 cod_ibge, nome_mun = identificar_municipio_es(row[col_cod])
@@ -361,7 +470,6 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
             rank_reg_val = ler_rank_col(col_rank_reg)
             rank_gen_val = ler_rank_col(col_rank)
 
-            # Infere o tipo de ranking caso exista apenas uma coluna genérica de ranking na guia
             if rank_gen_val is not None:
                 ctx_guia = normalizar_chave(nome_guia)
                 if "cluster" in ctx_guia and rank_cl_val is None:
@@ -400,7 +508,7 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
                     m_item["microrregiao"] = micro_val
                 return m_item
 
-            # Caso A: Tabela longa (já tem coluna explícita de indicador/nota)
+            # Caso A: Tabela longa (coluna explicita de nota/valor)
             if col_nota is not None and col_nota < len(row):
                 val_num = normalizar_numero(row[col_nota])
                 if val_num is not None:
@@ -465,7 +573,10 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
 
             # Caso B: Tabela larga (colunas = anos 2019..2026, eixos, indicadores e colunas de ranking)
             rotulo_base = nome_mun or ind_val or cat_val or limpar_texto(row[0])
-            cols_ja_lidas = {col_mun, col_cod, col_cluster, col_micro, col_ano, col_eixo, col_cat, col_ind, col_rank, col_rank_est, col_rank_cl, col_rank_reg}
+            cols_ja_lidas = {
+                col_mun, col_cod, col_cluster, col_micro, col_ano,
+                col_eixo, col_cat, col_ind, col_rank, col_rank_est, col_rank_cl, col_rank_reg
+            }
 
             for c_idx, val_cel in enumerate(row):
                 if c_idx in cols_ja_lidas:
@@ -544,20 +655,18 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
                                 if r_reg_col is not None:
                                     m_item["ranking_regional"] = r_reg_col
 
-    # Calcula automaticamente as posições (Estado, Cluster e Microrregião) caso alguma guia da planilha não traga a coluna explícita
+    # Calcula automaticamente as posicoes (Estado, Cluster e Microrregiao) caso alguma guia omita
     por_ano = {}
     for item in mapa_municipios.values():
         if item.get("ano") and item.get("ian_geral") is not None:
             por_ano.setdefault(item["ano"], []).append(item)
 
     for ano_k, itens_ano in por_ano.items():
-        # Ranking Estadual (1º a 78º no ES)
         ord_est = sorted(itens_ano, key=lambda x: x["ian_geral"], reverse=True)
         for pos, it in enumerate(ord_est, start=1):
             if it["ranking_estado"] is None:
                 it["ranking_estado"] = pos
 
-        # Ranking por Cluster
         grupos_cl = {}
         for it in itens_ano:
             if it.get("cluster"):
@@ -567,7 +676,6 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
                 if it["ranking_cluster"] is None:
                     it["ranking_cluster"] = pos
 
-        # Ranking Regional (Microrregião)
         grupos_reg = {}
         for it in itens_ano:
             if it.get("microrregiao"):
@@ -577,7 +685,6 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
                 if it["ranking_regional"] is None:
                     it["ranking_regional"] = pos
 
-        # Rankings Estaduais por Eixo
         for campo_nota, campo_rank in [
             ("eixo_infraestrutura", "ranking_eixo_infraestrutura"),
             ("eixo_potencial_mercado", "ranking_eixo_potencial_mercado"),
@@ -597,11 +704,10 @@ async def baixar_sharepoint_com_fallback(url, tipo_esperado):
 
 
 def extrair_metodologia_clusters_pdf(paginas_pdf, url_pdf, lista_municipios):
-    """Extrai a explicação metodológica de cada cluster do Referencial Teórico PDF e associa os municípios."""
+    """Extrai a explicacao metodologica de cada cluster do Referencial Teorico PDF e associa os municipios."""
     texto_completo = "\n".join(p.get("texto", "") for p in paginas_pdf)
     linhas = [limpar_texto(l) for l in texto_completo.splitlines() if limpar_texto(l)]
 
-    # Mapeia municípios por cluster a partir da planilha Excel
     muns_por_cluster = {}
     for m in lista_municipios:
         cl = limpar_texto(m.get("cluster"))
@@ -628,7 +734,6 @@ def extrair_metodologia_clusters_pdf(paginas_pdf, url_pdf, lista_municipios):
             continue
 
         if cluster_atual:
-            # Encerra captura se entrar em outro capítulo grande
             if re.match(r"^(\d+\.\s+[A-ZÁÉÍÓÚÂÊÔÃÕÇ]{4,}|refer[êe]ncias|anexo|ap[êe]ndice)", linha):
                 cluster_atual = None
                 continue
@@ -636,10 +741,7 @@ def extrair_metodologia_clusters_pdf(paginas_pdf, url_pdf, lista_municipios):
                 clusters_blocos[cluster_atual]["paragrafos"].append(linha)
 
     registros_metodologia = []
-    todos_nomes_clusters = sorted(
-        set(list(clusters_blocos.keys()) + list(muns_por_cluster.keys())),
-        key=lambda x: x,
-    )
+    todos_nomes_clusters = sorted(set(list(clusters_blocos.keys()) + list(muns_por_cluster.keys())))
 
     for cl_nome in todos_nomes_clusters:
         info_pdf = clusters_blocos.get(cl_nome, {})
@@ -647,7 +749,6 @@ def extrair_metodologia_clusters_pdf(paginas_pdf, url_pdf, lista_municipios):
         if len(descricao) > 1800:
             descricao = descricao[:1800].rsplit(" ", 1)[0] + "..."
 
-        # Busca municípios correspondentes na planilha
         muns = sorted(muns_por_cluster.get(cl_nome, set()))
         if not muns:
             for k_m, v_m in muns_por_cluster.items():
@@ -758,121 +859,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-```
-```markdown:Workflow Conjuntura Econômica (incluindo IAN-Findes):.github/workflows/atualizar_conjuntura.yml
-name: Robô Conjuntura Econômica ES
-
-on:
-  schedule:
-    # Execução automática mensal (dia 12 às 08h BRT / 11h UTC)
-    - cron: '0 11 12 * *'
-
-  workflow_dispatch:
-    inputs:
-      fonte:
-        description: 'Fonte de dados para coletar'
-        required: true
-        default: 'ian_findes'
-        type: choice
-        options:
-          - ian_findes
-          - iae_findes
-          - ijsn_panorama
-          - ijsn_servicos
-          - novo_caged
-          - todas
-      modo_execucao:
-        description: 'Modo de execução'
-        required: true
-        default: 'atualizar'
-        type: choice
-        options:
-          - atualizar
-          - apenas_tabular
-
-permissions:
-  contents: write
-
-jobs:
-  coletar_conjuntura_es:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: 1. Baixar repositório
-        uses: actions/checkout@v4
-
-      - name: 2. Configurar Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: 3. Instalar dependências Python
-        run: |
-          pip install requests beautifulsoup4 openpyxl xlrd pandas pypdf pdfplumber py7zr
-
-      - name: 4. Instalar Chromium (somente se a fonte exigir navegador)
-        if: ${{ github.event_name == 'schedule' || inputs.fonte == 'ian_findes' || inputs.fonte == 'ijsn_servicos' || inputs.fonte == 'todas' }}
-        run: |
-          pip install playwright
-          playwright install chromium
-          playwright install-deps chromium
-
-      - name: 5. Coletar IAN-Findes (Ambiente de Negócios e Clusters)
-        if: ${{ github.event_name == 'schedule' || inputs.fonte == 'ian_findes' || inputs.fonte == 'todas' }}
-        env:
-          MODO_EXECUCAO: ${{ github.event_name == 'schedule' && 'atualizar' || inputs.modo_execucao }}
-        run: python coletor_ian_findes.py
-
-      - name: 6. Coletar IAE-Findes (Planilhas Oficiais)
-        if: ${{ github.event_name == 'schedule' || inputs.fonte == 'iae_findes' || inputs.fonte == 'todas' }}
-        env:
-          MODO_EXECUCAO: ${{ github.event_name == 'schedule' && 'atualizar' || inputs.modo_execucao }}
-        run: python coletor_iae_findes.py
-
-      - name: 7. Coletar Panorama Econômico IJSN (Resumos Analíticos)
-        if: ${{ github.event_name == 'schedule' || inputs.fonte == 'ijsn_panorama' || inputs.fonte == 'todas' }}
-        env:
-          MODO_EXECUCAO: ${{ github.event_name == 'schedule' && 'atualizar' || inputs.modo_execucao }}
-        run: python coletor_ijsn_conjuntura.py
-
-      - name: 8. Coletar IJSN Serviços
-        if: ${{ github.event_name == 'schedule' || inputs.fonte == 'ijsn_servicos' || inputs.fonte == 'todas' }}
-        env:
-          MODO_EXECUCAO: ${{ github.event_name == 'schedule' && 'atualizar' || inputs.modo_execucao }}
-        run: python coletor_ijsn_servicos.py
-
-      - name: 9. Coletar Novo CAGED (Microdados Oficiais)
-        if: ${{ github.event_name == 'schedule' || inputs.fonte == 'novo_caged' || inputs.fonte == 'todas' }}
-        env:
-          MODO_EXECUCAO: ${{ github.event_name == 'schedule' && 'atualizar' || inputs.modo_execucao }}
-        run: python coletor_caged_microdados.py
-
-      - name: 10. Salvar JSONs e CSVs atualizados no repositório
-        run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "Robô Conjuntura ES"
-          mkdir -p dados
-          git add dados/
-          if ! git diff --staged --quiet; then
-            git commit -m "Atualização Conjuntura (${{ github.event.inputs.fonte || 'todas' }}) - $(date +'%Y-%m-%d')"
-            for i in 1 2 3; do
-              git pull --rebase origin ${{ github.ref_name }} && git push origin ${{ github.ref_name }} && break
-              sleep 3
-            done
-          else
-            echo "Nenhuma alteração nova em dados/ para comitar."
-          fi
-```
-
-Criei o **`coletor_ian_findes.py`** e atualizei o workflow **`.github/workflows/atualizar_conjuntura.yml`** com a opção **`ian_findes`**.
-
-### O que o `coletor_ian_findes.py` faz:
-1. **Baixa automaticamente as duas fontes oficiais do SharePoint do Observatório Findes** (tentando primeiro o download HTTP direto via `download.aspx`/`?download=1` e usando o Playwright como fallback caso o SharePoint exija sessão de navegador):
-   - A planilha Excel (`.xlsx`) com todos os **78 municípios do ES**, seus respectivos **clusters (Clusters 1 a 6)**, os **4 eixos** (*Infraestrutura*, *Potencial de Mercado*, *Capital Humano* e *Gestão Pública*), categorias e os **42 indicadores**;
-   - O **Referencial Teórico 2026 (`.pdf`)**, extraindo a **explicação metodológica de cada cluster** e vinculando os municípios integrantes de cada grupo.
-2. **Arquivos gerados na pasta `dados/`:**
-   - `dados/ian_findes_tabular.csv` (e `.json`) — série completa com todas as guias, municípios, clusters, anos, eixos, categorias e indicadores;
-   - `dados/ian_findes_municipios_clusters.csv` (e `.json`) — tabela consolidada por município e ano com o **cluster** e as notas do IAN Geral e dos 4 eixos;
-   - `dados/ian_findes_clusters_metodologia.csv` (e `.json`) — explicação detalhada de cada cluster extraída do Referencial Teórico 2026 + lista de cidades de cada cluster;
-   - `dados/ian_findes_bruto.json` — backup bruto das guias da planilha e do texto do PDF.
