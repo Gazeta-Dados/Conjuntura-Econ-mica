@@ -215,6 +215,25 @@ def localizar_ultima_planilha_iae():
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
+    # Mapeia abas/painéis de ano do Elementor/WordPress (ex.: tab 2026, 2025, 2024...)
+    mapa_anos_paineis = {}
+    anos_tabs = []
+    for el in soup.find_all(["button", "a", "div", "li", "span"]):
+        txt_el = limpar_texto(el.get_text(" ", strip=True))
+        if re.fullmatch(r"20\d{2}", txt_el):
+            ano_tab = int(txt_el)
+            anos_tabs.append(ano_tab)
+            ctrl = el.get("aria-controls") or (el.get("href", "").lstrip("#") if el.get("href", "").startswith("#") else "")
+            if ctrl:
+                mapa_anos_paineis[ctrl] = ano_tab
+
+    paineis_conteudo = soup.find_all(attrs={"role": "tabpanel"})
+    if len(paineis_conteudo) == len(anos_tabs) and anos_tabs:
+        for painel, ano_tab in zip(paineis_conteudo, anos_tabs):
+            pid = painel.get("id")
+            if pid:
+                mapa_anos_paineis[pid] = ano_tab
+
     candidatos = []
     vistos = set()
 
@@ -224,33 +243,56 @@ def localizar_ultima_planilha_iae():
         if full_url in vistos:
             continue
 
-        container = a.find_parent(["tr", "li", "div", "article", "section"])
-        contexto = limpar_texto(container.get_text(" | ", strip=True)) if container else ""
+        # Sobe até 6 níveis na árvore HTML para capturar o cabeçalho da seção ("Planilhas") e o painel do ano ("2026")
+        ancestrais_txt = []
+        ano_painel = None
+        eh_secao_planilhas = False
+        curr = a.parent
+        for _ in range(7):
+            if not curr or getattr(curr, "name", None) in (None, "body", "html"):
+                break
+            cid = curr.get("id") or ""
+            if cid in mapa_anos_paineis and ano_painel is None:
+                ano_painel = mapa_anos_paineis[cid]
+            txt_anc = limpar_texto(curr.get_text(" | ", strip=True))
+            if txt_anc and len(txt_anc) <= 600:
+                ancestrais_txt.append(txt_anc)
+                if "planilhas" in normalizar_chave(txt_anc):
+                    eh_secao_planilhas = True
+            curr = curr.parent
+
+        contexto = ancestrais_txt[0] if ancestrais_txt else ""
+        contexto_amplo = " | ".join(ancestrais_txt[:3])
         titulo_link = limpar_texto(a.get_text(" ", strip=True))
         nome_arq = os.path.basename(full_url.split("?")[0])
-        texto_comb = f"{titulo_link} {nome_arq} {contexto}"
+        texto_comb = f"{titulo_link} {nome_arq} {contexto_amplo}"
         low_comb = normalizar_chave(texto_comb)
 
         eh_excel = (
             re.search(r"\.(xlsx|xls)(\?|#|$)", full_url.lower()) is not None
+            or eh_secao_planilhas
             or "planilha" in low_comb
         )
         eh_outro_doc = re.search(r"\.(pdf|pptx|ppt|docx|doc)(\?|#|$)", full_url.lower()) is not None
 
         if eh_excel and not eh_outro_doc:
             vistos.add(full_url)
-            ano, trim = extrair_ano_trimestre(f"{nome_arq} {titulo_link} {contexto[:200]}")
-            trim_num = int(trim[0]) if trim and trim[0].isdigit() else 0
-
+            ano_txt, trim = extrair_ano_trimestre(f"{nome_arq} {titulo_link} {contexto_amplo}")
             m_upload = re.search(r"/uploads/(20\d{2})/(0[1-9]|1[0-2])/", full_url)
+            upload_ano = int(m_upload.group(1)) if m_upload else 0
             upload_ord = int(f"{m_upload.group(1)}{m_upload.group(2)}") if m_upload else 0
+
+            # Prioriza: ano explícito no nome do arquivo -> ano do painel/aba (ex.: 2026) -> ano do upload -> ano do texto
+            ano_arq, _ = extrair_ano_trimestre(nome_arq)
+            ano_final = ano_arq or ano_painel or upload_ano or ano_txt or 0
+            trim_num = int(trim[0]) if trim and trim[0].isdigit() else 0
 
             candidatos.append({
                 "url": full_url,
                 "titulo": titulo_link or nome_arq,
                 "arquivo": nome_arq,
                 "contexto": contexto[:350],
-                "ano_edicao": ano or 0,
+                "ano_edicao": ano_final,
                 "trimestre_edicao": trim,
                 "trim_num": trim_num,
                 "upload_ord": upload_ord,
