@@ -87,13 +87,13 @@ def salvar_json(caminho, dados):
 
 def salvar_csv(caminho, registros, colunas_preferenciais=None):
     os.makedirs(os.path.dirname(caminho), exist_ok=True)
-    if not registros:
-        return
     colunas = list(colunas_preferenciais) if colunas_preferenciais else []
     for r in registros:
         for k in r.keys():
             if k not in colunas:
                 colunas.append(k)
+    if not colunas:
+        return
     with open(caminho, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=colunas, delimiter=",", extrasaction="ignore")
         writer.writeheader()
@@ -240,6 +240,26 @@ def decodificar_dsr_powerbi(payload, contexto_aba="Geral", contexto_filtro=""):
     return extraidos
 
 
+async def aceitar_cookies_ijsn(page):
+    try:
+        clicou = await page.evaluate(r"""() => {
+            const botoes = Array.from(document.querySelectorAll('button, a, input[type="button"]'));
+            for (const b of botoes) {
+                const txt = (b.innerText || b.value || '').trim().toLowerCase();
+                if (txt === 'aceitar todos' || txt === 'aceitar tudo e fechar' || txt.includes('aceitar todos')) {
+                    b.click();
+                    return txt;
+                }
+            }
+            return '';
+        }""")
+        if clicou:
+            print(f"   [COOKIES IJSN] Banner aceito: '{clicou}'")
+            await asyncio.sleep(3.0)
+    except Exception:
+        pass
+
+
 async def coletar_conjuntura_ijsn():
     resultado = {
         "sucesso": False,
@@ -290,53 +310,75 @@ async def coletar_conjuntura_ijsn():
         page.on("response", on_response)
 
         try:
-            await page.goto(URL_CONJUNTURA_IJSN, wait_until="domcontentloaded", timeout=75000)
-            await asyncio.sleep(5.0)
+            await page.goto(URL_CONJUNTURA_IJSN, wait_until="networkidle", timeout=90000)
+            await asyncio.sleep(4.0)
+            await aceitar_cookies_ijsn(page)
+
+            # Aguarda o iframe do Power BI ser injetado na página após aceitar cookies
+            try:
+                await page.wait_for_selector('iframe[src*="powerbi"]', timeout=15000)
+            except Exception:
+                pass
 
             iframes_src = await page.evaluate(r"""() => {
                 return Array.from(document.querySelectorAll('iframe'))
                     .map(f => f.src || f.getAttribute('data-src') || '')
                     .filter(Boolean);
             }""")
-            for src in iframes_src:
-                full_src = urljoin(URL_CONJUNTURA_IJSN, src)
-                if "powerbi" in full_src.lower() or "report" in full_src.lower():
-                    urls_pbi.add(full_src)
+            html_pagina = await page.content()
+            links_regex = re.findall(r'https://app\.powerbi\.com/view\?[^"\'\s<>]+', html_pagina)
 
-            pbi_page = page
+            url_embed_pbi = ""
             for src in iframes_src:
                 full_src = urljoin(URL_CONJUNTURA_IJSN, src)
                 if "powerbi" in full_src.lower():
-                    pbi_page = await context.new_page()
-                    pbi_page.on("response", on_response)
-                    await pbi_page.goto(full_src, wait_until="domcontentloaded", timeout=75000)
-                    await asyncio.sleep(6.0)
-                    break
+                    urls_pbi.add(full_src)
+                    if not url_embed_pbi:
+                        url_embed_pbi = full_src
+            for lk in links_regex:
+                lk_limpo = lk.replace("&amp;", "&")
+                urls_pbi.add(lk_limpo)
+                if not url_embed_pbi:
+                    url_embed_pbi = lk_limpo
+
+            print(f"   [DEBUG IJSN] Iframes encontrados: {len(iframes_src)} | URL PowerBI: {url_embed_pbi[:120]}")
+
+            pbi_page = page
+            if url_embed_pbi:
+                pbi_page = await context.new_page()
+                pbi_page.on("response", on_response)
+                await pbi_page.goto(url_embed_pbi, wait_until="networkidle", timeout=90000)
+                await asyncio.sleep(7.0)
 
             resultado["urls_powerbi"] = sorted(urls_pbi)
 
+            # Procura tanto abas padrão do rodapé do Power BI quanto botões de navegação internos do painel
             nomes_abas = await pbi_page.evaluate(r"""() => {
                 const seletores = [
                     'button[role="tab"]',
                     '.navigation-wrapper button',
                     '.pageNavigator button',
                     'li[role="tab"]',
-                    '[data-testid="page-navigation-item"]'
+                    '[data-testid="page-navigation-item"]',
+                    '.visual-actionButton [aria-label]',
+                    '[role="button"][aria-label]'
                 ];
                 const out = [];
                 const vistos = new Set();
+                const ignorar = new Set(['fechar', 'close', 'menu', 'ajuda', 'help', 'zoom in', 'zoom out', 'reset']);
                 seletores.forEach(sel => {
                     document.querySelectorAll(sel).forEach(el => {
                         const nm = (el.innerText || el.getAttribute('aria-label') || '').trim();
-                        if (nm && !vistos.has(nm) && nm.length < 90) {
+                        if (nm && !vistos.has(nm) && nm.length >= 2 && nm.length < 70 && !ignorar.has(nm.toLowerCase())) {
                             vistos.add(nm);
                             out.push(nm);
                         }
                     });
                 });
-                return out;
+                return out.slice(0, 25);
             }""")
             resultado["abas_visitadas"] = nomes_abas
+            print(f"   [DEBUG IJSN] Abas/botões detectados ({len(nomes_abas)}): {nomes_abas}")
 
             abas_para_visitar = nomes_abas if nomes_abas else ["Pagina_Inicial"]
 
@@ -350,7 +392,9 @@ async def coletar_conjuntura_ijsn():
                             '.navigation-wrapper button',
                             '.pageNavigator button',
                             'li[role="tab"]',
-                            '[data-testid="page-navigation-item"]'
+                            '[data-testid="page-navigation-item"]',
+                            '.visual-actionButton [aria-label]',
+                            '[role="button"][aria-label]'
                         ];
                         for (const sel of seletores) {
                             for (const el of document.querySelectorAll(sel)) {
@@ -363,7 +407,7 @@ async def coletar_conjuntura_ijsn():
                         }
                         return false;
                     }""", nome_aba)
-                    await asyncio.sleep(3.5)
+                    await asyncio.sleep(4.0)
 
                 # Abre dropdowns de filtros na aba para revelar opções ocultas (anos, subsetores, atividades)
                 await pbi_page.evaluate(r"""async () => {
@@ -435,6 +479,11 @@ async def coletar_conjuntura_ijsn():
             resultado["total_respostas_api"] = len(payloads_api)
             resultado["registros_brutos"] = linhas_decodificadas
             resultado["sucesso"] = len(linhas_decodificadas) > 0 or len(resultado["quadros_visuais"]) > 5
+            print(
+                f"   [DEBUG IJSN] Respostas API: {len(payloads_api)} | "
+                f"Linhas DSR decodificadas: {len(linhas_decodificadas)} | "
+                f"Quadros visuais: {len(resultado['quadros_visuais'])}"
+            )
 
         except Exception as e:
             resultado["erro"] = str(e)
@@ -584,11 +633,10 @@ async def main():
     else:
         print("Coletando Conjuntura Econômica do IJSN (todos os anos, setores e subsetores)...")
         dados_pbi = await coletar_conjuntura_ijsn()
-        if dados_pbi.get("sucesso"):
-            base_bruta["painel"] = dados_pbi
-            base_bruta["ultima_atualizacao"] = agora_str
-            salvar_json(ARQUIVO_BRUTO, base_bruta)
-        geral, subsetores = processar_conjuntura(base_bruta.get("painel") or {}, agora_str)
+        base_bruta["painel"] = dados_pbi
+        base_bruta["ultima_atualizacao"] = agora_str
+        salvar_json(ARQUIVO_BRUTO, base_bruta)
+        geral, subsetores = processar_conjuntura(dados_pbi, agora_str)
 
     cols_geral = ["fonte_extracao", "data_coleta", "uf", "ano", "periodo", "indicador_ou_tema", "aba_painel"]
     cols_sub = ["fonte_extracao", "data_coleta", "uf", "ano", "periodo", "setor", "subsetor", "aba_painel"]
